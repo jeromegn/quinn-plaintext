@@ -1,16 +1,12 @@
-use std::{
-    hash::{Hash, Hasher},
-    sync::Arc,
-};
+use std::sync::Arc;
 
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 
 use quinn_proto::{
     crypto::{self, CryptoError, HeaderKey},
     transport_parameters, ConnectionId, Side, TransportError,
 };
-use seahash::SeaHasher;
-use tracing::{error, trace};
+use tracing::trace;
 
 /// Sets up a basic [`quinn::ServerConfig`] for use with plaintext cryptography.
 ///
@@ -280,19 +276,31 @@ impl crypto::ServerConfig for PlaintextServerConfig {
 // forward all calls to inner except those related to packet encryption/decryption
 impl crypto::PacketKey for PlaintextPacketKey {
     fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
-        trace!(side = ?self.side, "PacketKey::encrypt packet: {packet}, header_len: {header_len}");
-        let (header, payload_tag) = buf.split_at_mut(header_len);
-        trace!(side = ?self.side, "header: {header:?}");
-        trace!(side = ?self.side, "payload_tag: {payload_tag:?}");
-        let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
-        trace!("tag_storage: {tag_storage:?}");
-        let mut hasher = SeaHasher::default();
-        header.hash(&mut hasher);
-        payload.hash(&mut hasher);
-        let checksum = hasher.finish();
-        trace!("checksum: {checksum:?}");
-        tag_storage.copy_from_slice(&checksum.to_be_bytes());
-        trace!("tag_storage (after put): {tag_storage:?}");
+        trace!(
+            side = ?self.side,
+            "PacketKey::encrypt packet: {packet}, header_len: {header_len}, buf_len: {}",
+            buf.len(),
+        );
+
+        #[cfg(feature = "checksum")]
+        {
+            use std::hash::{Hash, Hasher};
+            use seahash::SeaHasher;
+
+            let (header, payload_tag) = buf.split_at_mut(header_len);
+            trace!(side = ?self.side, "header: {header:?}");
+            trace!(side = ?self.side, "payload_tag: {payload_tag:?}");
+            let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
+            trace!("tag_storage: {tag_storage:?}");
+            let mut hasher = SeaHasher::default();
+            header.hash(&mut hasher);
+            payload.hash(&mut hasher);
+            let checksum = hasher.finish();
+            trace!("checksum: {checksum:?}");
+            tag_storage.copy_from_slice(&checksum.to_be_bytes());
+            trace!("tag_storage (after put): {tag_storage:?}");
+        }
+
         // do nothing
     }
 
@@ -302,22 +310,34 @@ impl crypto::PacketKey for PlaintextPacketKey {
         header: &[u8],
         payload: &mut BytesMut,
     ) -> Result<(), CryptoError> {
-        trace!(side = ?self.side, "PacketKey::decrypt packet: {packet}, header: {header:?}");
+        trace!(
+            side = ?self.side,
+            "PacketKey::decrypt packet: {packet}, header: {header:?}, payload_len: {}",
+            payload.len(),
+        );
 
-        let mut tag_storage = payload.split_off(payload.len() - self.tag_len());
+        #[cfg(feature = "checksum")]
+        {
+            use std::hash::{Hash, Hasher};
+            use bytes::Buf;
+            use seahash::SeaHasher;
+            use tracing::error;
 
-        trace!(side = ?self.side, "payload: {:?}", payload.as_ref());
-        trace!(side = ?self.side, "tag_storage: {:?}", tag_storage.as_ref());
+            let mut tag_storage = payload.split_off(payload.len() - self.tag_len());
 
-        let mut hasher = SeaHasher::default();
-        header.hash(&mut hasher);
-        payload.hash(&mut hasher);
-        let checksum = hasher.finish();
+            trace!(side = ?self.side, "payload: {:?}", payload.as_ref());
+            trace!(side = ?self.side, "tag_storage: {:?}", tag_storage.as_ref());
 
-        let expected = tag_storage.get_u64();
-        if checksum != expected {
-            error!(side = ?self.side, "checksum mismatch, expected {expected}, got: {checksum}");
-            return Err(CryptoError);
+            let mut hasher = SeaHasher::default();
+            header.hash(&mut hasher);
+            payload.hash(&mut hasher);
+            let checksum = hasher.finish();
+
+            let expected = tag_storage.get_u64();
+            if checksum != expected {
+                error!(side = ?self.side, "checksum mismatch, expected {expected}, got: {checksum}");
+                return Err(CryptoError);
+            }
         }
 
         // do nothing
@@ -326,7 +346,7 @@ impl crypto::PacketKey for PlaintextPacketKey {
 
     fn tag_len(&self) -> usize {
         trace!(side = ?self.side, "PacketKey::tag_len");
-        8
+        if cfg!(feature = "checksum") { 8 } else { 0 }
     }
 
     fn confidentiality_limit(&self) -> u64 {
