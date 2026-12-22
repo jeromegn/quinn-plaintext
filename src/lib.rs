@@ -1,3 +1,17 @@
+//! Use QUIC without encryption.
+//!
+//! # Features
+//!
+//! quinn-proto needs a crypto backend for its randomized handshake token key, so at least one of
+//! these features must be enabled. Packets are plaintext with either.
+//!
+//! - `ring` (default): selects *ring*. It takes precedence if both features are enabled.
+//! - `aws-lc-rs`: selects aws-lc-rs. Use `default-features = false, features = ["aws-lc-rs"]` for a
+//!   build without *ring*.
+
+#[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+compile_error!("quinn-plaintext needs the `ring` or `aws-lc-rs` feature");
+
 use std::{
     hash::{Hash, Hasher},
     sync::Arc,
@@ -19,6 +33,8 @@ use tracing::{error, trace};
 /// ```
 /// let server = quinn::Endpoint::server(quinn_plaintext::server_config(), "[::]:0".parse().expect("failed to parse address"));
 /// ```
+// Without a provider `with_crypto` does not exist; leave only the `compile_error!` above.
+#[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
 pub fn server_config() -> quinn_proto::ServerConfig {
     quinn_proto::ServerConfig::with_crypto(Arc::new(PlaintextServerConfig::new()))
 }
