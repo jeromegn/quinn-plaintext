@@ -2,7 +2,7 @@
 //!
 //! # Features
 //!
-//! quinn-proto needs a crypto backend for its randomized handshake token key, so at least one of
+//! `quinn-proto` needs a crypto backend for its randomized handshake token key, so at least one of
 //! these features must be enabled. Packets are plaintext with either.
 //!
 //! - `ring` (default): selects *ring*. It takes precedence if both features are enabled.
