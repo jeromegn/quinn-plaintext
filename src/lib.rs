@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 
 use quinn_proto::{
     crypto::{self, CryptoError, HeaderKey},
@@ -191,12 +191,12 @@ impl crypto::Session for PlaintextSession {
         trace!(side = ?self.side, "read_handshake {buf:?}");
 
         if self.peer_params.is_none() {
-            self.peer_params = Some(
-                transport_parameters::TransportParameters::read(self.side, &mut buf)
-                    .expect("could not read shit"),
-            );
+            self.peer_params = Some(transport_parameters::TransportParameters::read(
+                self.side, &mut buf,
+            )?);
+            return Ok(true);
         }
-        Ok(true)
+        Ok(false)
     }
 
     fn transport_parameters(
@@ -320,23 +320,35 @@ impl crypto::PacketKey for PlaintextPacketKey {
     ) -> Result<(), CryptoError> {
         trace!(side = ?self.side, "PacketKey::decrypt packet: {packet}, header: {header:?}");
 
-        let mut tag_storage = payload.split_off(payload.len() - self.tag_len());
+        let Some(plain_len) = payload.len().checked_sub(self.tag_len()) else {
+            trace!(
+                side = ?self.side,
+                "payload too short for checksum tag: {} < {}",
+                payload.len(),
+                self.tag_len()
+            );
+            return Err(CryptoError);
+        };
+        let (plain, tag_storage) = payload.split_at(plain_len);
 
-        trace!(side = ?self.side, "payload: {:?}", payload.as_ref());
-        trace!(side = ?self.side, "tag_storage: {:?}", tag_storage.as_ref());
+        trace!(side = ?self.side, "payload: {plain:?}");
+        trace!(side = ?self.side, "tag_storage: {tag_storage:?}");
 
         let mut hasher = SeaHasher::default();
         header.hash(&mut hasher);
-        payload.hash(&mut hasher);
+        plain.hash(&mut hasher);
         let checksum = hasher.finish();
 
-        let expected = tag_storage.get_u64();
+        let Ok(tag) = tag_storage.try_into() else {
+            return Err(CryptoError);
+        };
+        let expected = u64::from_be_bytes(tag);
         if checksum != expected {
             error!(side = ?self.side, "checksum mismatch, expected {expected}, got: {checksum}");
             return Err(CryptoError);
         }
 
-        // do nothing
+        payload.truncate(plain_len);
         Ok(())
     }
 
@@ -425,5 +437,319 @@ mod tests {
         let (buf, _) = tokio::join!(server_fut, client_fut);
 
         assert_eq!(buf, test_data);
+    }
+
+    fn build_initial_datagram(
+        dcid: &[u8; 8],
+        payload_without_tag: &[u8],
+        tag_mode: Option<bool>,
+    ) -> Vec<u8> {
+        let tag_len = if tag_mode.is_some() { 8 } else { 0 };
+        let pn = [0u8; 4];
+        let payload_and_pn_len = pn.len() + payload_without_tag.len() + tag_len;
+        assert!(payload_and_pn_len < 16384);
+
+        let mut packet = Vec::with_capacity(1200);
+        // Long header, fixed bit, Initial (v1), 4-byte packet number (0x03)
+        packet.push(0xc3);
+        // QUIC v1
+        packet.extend_from_slice(&1u32.to_be_bytes());
+        // DCID (8 bytes)
+        packet.push(dcid.len() as u8);
+        packet.extend_from_slice(dcid);
+        // SCID (8 bytes)
+        let scid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        packet.push(scid.len() as u8);
+        packet.extend_from_slice(&scid);
+        // Token length = 0
+        packet.push(0x00);
+        // Length varint (2-byte encoding)
+        packet.extend_from_slice(&((payload_and_pn_len as u16) | 0x4000).to_be_bytes());
+        // 4-byte packet number
+        packet.extend_from_slice(&pn);
+
+        let header_len = packet.len();
+        packet.extend_from_slice(payload_without_tag);
+
+        if let Some(valid_tag) = tag_mode {
+            let (header, plain) = packet.split_at(header_len);
+            let mut hasher = SeaHasher::default();
+            header.hash(&mut hasher);
+            plain.hash(&mut hasher);
+            let mut checksum = hasher.finish();
+            if !valid_tag {
+                checksum ^= 1;
+            }
+            packet.extend_from_slice(&checksum.to_be_bytes());
+        }
+
+        if packet.len() < 1200 {
+            packet.resize(1200, 0);
+        }
+        packet
+    }
+
+    fn init_test_tracing() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    }
+
+    async fn send_client_message(addr: std::net::SocketAddr, msg: &[u8]) {
+        let client_config = quinn::ClientConfig::new(Arc::new(PlaintextClientConfig::new()));
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+            .expect("could not create endpoint client");
+
+        let conn = client
+            .connect_with(client_config, addr, "plaintext.test")
+            .expect("could not create connection future")
+            .await
+            .expect("could not connect to server");
+
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(msg).await.unwrap();
+        send.finish().unwrap();
+        send.stopped().await.unwrap();
+    }
+
+    #[test]
+    fn decrypt_rejects_short_payloads() {
+        init_test_tracing();
+
+        let key = PlaintextPacketKey::new(Side::Server);
+        let header = b"test-header";
+
+        for len in 0..crypto::PacketKey::tag_len(&key) {
+            let mut payload = BytesMut::from(&vec![0xabu8; len][..]);
+            assert!(
+                crypto::PacketKey::decrypt(&key, 0, header, &mut payload).is_err(),
+                "payload of len {len} should fail decryption without panicking"
+            );
+        }
+
+        let mut buf = Vec::from(&header[..]);
+        buf.extend_from_slice(b"hello");
+        buf.extend_from_slice(&[0u8; 8]);
+        crypto::PacketKey::encrypt(&key, 0, &mut buf, header.len());
+
+        let mut valid_payload = BytesMut::from(&buf[header.len()..]);
+        let mut wrong_payload = valid_payload.clone();
+        wrong_payload[0] ^= 0xff;
+
+        assert!(crypto::PacketKey::decrypt(&key, 0, header, &mut wrong_payload).is_err());
+        assert!(crypto::PacketKey::decrypt(&key, 0, header, &mut valid_payload).is_ok());
+        assert_eq!(&valid_payload[..], b"hello");
+    }
+
+    #[test]
+    fn read_handshake_rejects_malformed_transport_params() {
+        init_test_tracing();
+
+        for side in [Side::Server, Side::Client] {
+            let default_params =
+                transport_parameters::TransportParameters::read(Side::Server, &mut &[][..])
+                    .unwrap();
+            let mut session = PlaintextSession::new(side, default_params);
+
+            // Truncated parameter: ID 0x01 (max_idle_timeout), length 4, only 1 value byte
+            let err = crypto::Session::read_handshake(&mut session, &[0x01, 0x04, 0xaa])
+                .expect_err("truncated transport parameters must return an error");
+            assert_eq!(
+                err.code,
+                quinn_proto::TransportErrorCode::TRANSPORT_PARAMETER_ERROR
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn short_initial_payload_does_not_crash_server() {
+        init_test_tracing();
+
+        let server = quinn::Endpoint::server(server_config(), "127.0.0.1:0".parse().unwrap())
+            .expect("could not create endpoint server");
+        let addr = server.local_addr().unwrap();
+
+        let bad_accept = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let incoming = server.accept().await.expect("expected incoming");
+                tokio::spawn(async move { incoming.await })
+                    .await
+                    .expect("accept task panicked")
+            }
+        });
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 3-byte payload (< 8-byte checksum tag)
+        let dgram = build_initial_datagram(&[1, 2, 3, 4, 5, 6, 7, 8], &[0, 0, 0], None);
+        sock.send_to(&dgram, addr).await.unwrap();
+
+        let res = bad_accept.await.expect("outer task panicked");
+        assert!(res.is_err(), "short payload initial must be rejected");
+
+        // Verify the endpoint is still healthy and accepts a normal client afterwards
+        let expected = b"hello after short packet";
+        let server_fut = async {
+            let incoming = server.accept().await.expect("server closed unexpectedly");
+            let conn = incoming.await.expect("valid client handshake failed");
+            let mut recv = conn.accept_uni().await.unwrap();
+            let mut buf = vec![0u8; expected.len()];
+            recv.read_exact(&mut buf).await.unwrap();
+            buf
+        };
+        let (received, _) = tokio::join!(server_fut, send_client_message(addr, expected));
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn truncated_transport_params_do_not_crash_server() {
+        init_test_tracing();
+
+        let server = quinn::Endpoint::server(server_config(), "127.0.0.1:0".parse().unwrap())
+            .expect("could not create endpoint server");
+        let addr = server.local_addr().unwrap();
+
+        let bad_accept = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let incoming = server.accept().await.expect("expected incoming");
+                tokio::spawn(async move { incoming.await })
+                    .await
+                    .expect("accept task panicked")
+            }
+        });
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // CRYPTO frame (0x06), offset 0, len 3, with truncated transport parameter (id 0x01, len 4, 1 byte)
+        let crypto_frame = [0x06, 0x00, 0x03, 0x01, 0x04, 0xaa];
+        let dgram = build_initial_datagram(&[8, 7, 6, 5, 4, 3, 2, 1], &crypto_frame, Some(true));
+        sock.send_to(&dgram, addr).await.unwrap();
+
+        let res = bad_accept.await.expect("outer task panicked");
+        assert!(
+            res.is_err(),
+            "truncated transport parameters must be rejected"
+        );
+
+        // Verify the endpoint is still healthy and accepts a normal client afterwards
+        let expected = b"hello after truncated params";
+        let server_fut = async {
+            let incoming = server.accept().await.expect("server closed unexpectedly");
+            let conn = incoming.await.expect("valid client handshake failed");
+            let mut recv = conn.accept_uni().await.unwrap();
+            let mut buf = vec![0u8; expected.len()];
+            recv.read_exact(&mut buf).await.unwrap();
+            buf
+        };
+        let (received, _) = tokio::join!(server_fut, send_client_message(addr, expected));
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn malformed_and_random_initial_packets_do_not_crash_server() {
+        init_test_tracing();
+
+        let server = quinn::Endpoint::server(server_config(), "127.0.0.1:0".parse().unwrap())
+            .expect("could not create endpoint server");
+        let addr = server.local_addr().unwrap();
+
+        let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let server_loop = tokio::spawn({
+            let server = server.clone();
+            async move {
+                while let Some(incoming) = server.accept().await {
+                    let msg_tx = msg_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(conn) = incoming.await {
+                            if let Ok(mut recv) = conn.accept_uni().await {
+                                if let Ok(data) = recv.read_to_end(1024).await {
+                                    let _ = msg_tx.send(data);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut next_cid = 100u64;
+        let mut alloc_dcid = || {
+            next_cid += 1;
+            next_cid.to_be_bytes()
+        };
+
+        // Send all four packet types (short payload, truncated params + valid tag, wrong tag, valid client) 3 times
+        for round in 0..3u8 {
+            let short = build_initial_datagram(&alloc_dcid(), &[0, 0, 0], None);
+            sock.send_to(&short, addr).await.unwrap();
+
+            let truncated = build_initial_datagram(
+                &alloc_dcid(),
+                &[0x06, 0x00, 0x03, 0x01, 0x04, 0xaa],
+                Some(true),
+            );
+            sock.send_to(&truncated, addr).await.unwrap();
+
+            let wrong_tag =
+                build_initial_datagram(&alloc_dcid(), &[0x06, 0x00, 0x02, 0x1b, 0x00], Some(false));
+            sock.send_to(&wrong_tag, addr).await.unwrap();
+
+            let msg = [b'o', b'k', round];
+            send_client_message(addr, &msg).await;
+            assert_eq!(msg_rx.recv().await.unwrap(), msg);
+        }
+
+        // Send 3,000 deterministic pseudo-random first packets exercising short payloads,
+        // arbitrary CRYPTO payloads with valid checksums, arbitrary frames with valid checksums,
+        // and completely random datagrams.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for i in 0..3_000usize {
+            let dcid = alloc_dcid();
+            let dgram = match i % 4 {
+                0 => {
+                    // Short payload (0..8 bytes, no tag)
+                    let len = (next_u64() as usize) % 8;
+                    let bytes: Vec<u8> = (0..len).map(|_| next_u64() as u8).collect();
+                    build_initial_datagram(&dcid, &bytes, None)
+                }
+                1 => {
+                    // CRYPTO frame at offset 0 with random transport parameter bytes + valid checksum
+                    let body_len = ((next_u64() as usize) % 48) + 1;
+                    let mut frame = vec![0x06, 0x00, body_len as u8];
+                    frame.extend((0..body_len).map(|_| next_u64() as u8));
+                    build_initial_datagram(&dcid, &frame, Some(true))
+                }
+                2 => {
+                    // Arbitrary frame bytes + valid or invalid checksum
+                    let len = (next_u64() as usize) % 64;
+                    let bytes: Vec<u8> = (0..len).map(|_| next_u64() as u8).collect();
+                    let valid = (next_u64() & 1) == 0;
+                    build_initial_datagram(&dcid, &bytes, Some(valid))
+                }
+                _ => {
+                    // Raw random UDP datagram of varying sizes (1..1250 bytes)
+                    let len = ((next_u64() as usize) % 1250) + 1;
+                    (0..len).map(|_| next_u64() as u8).collect()
+                }
+            };
+            sock.send_to(&dgram, addr).await.unwrap();
+            if i % 32 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        // Verify a normal client still connects cleanly after all 3,000 packets
+        let final_msg = b"still alive";
+        send_client_message(addr, final_msg).await;
+        assert_eq!(msg_rx.recv().await.unwrap(), final_msg);
+
+        server.close(0u32.into(), b"done");
+        let _ = server_loop.await;
     }
 }
