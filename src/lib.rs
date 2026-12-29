@@ -12,10 +12,7 @@
 #[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
 compile_error!("quinn-plaintext needs the `ring` or `aws-lc-rs` feature");
 
-use std::{
-    hash::{Hash, Hasher},
-    sync::Arc,
-};
+use std::{hash::Hasher, sync::Arc};
 
 use bytes::BytesMut;
 
@@ -293,6 +290,15 @@ impl crypto::ServerConfig for PlaintextServerConfig {
     }
 }
 
+fn compute_checksum(header: &[u8], payload: &[u8]) -> u64 {
+    let mut hasher = SeaHasher::default();
+    hasher.write_u64(header.len() as u64);
+    hasher.write(header);
+    hasher.write_u64(payload.len() as u64);
+    hasher.write(payload);
+    hasher.finish()
+}
+
 // forward all calls to inner except those related to packet encryption/decryption
 impl crypto::PacketKey for PlaintextPacketKey {
     fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
@@ -302,10 +308,7 @@ impl crypto::PacketKey for PlaintextPacketKey {
         trace!(side = ?self.side, "payload_tag: {payload_tag:?}");
         let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
         trace!("tag_storage: {tag_storage:?}");
-        let mut hasher = SeaHasher::default();
-        header.hash(&mut hasher);
-        payload.hash(&mut hasher);
-        let checksum = hasher.finish();
+        let checksum = compute_checksum(header, payload);
         trace!("checksum: {checksum:?}");
         tag_storage.copy_from_slice(&checksum.to_be_bytes());
         trace!("tag_storage (after put): {tag_storage:?}");
@@ -334,10 +337,7 @@ impl crypto::PacketKey for PlaintextPacketKey {
         trace!(side = ?self.side, "payload: {plain:?}");
         trace!(side = ?self.side, "tag_storage: {tag_storage:?}");
 
-        let mut hasher = SeaHasher::default();
-        header.hash(&mut hasher);
-        plain.hash(&mut hasher);
-        let checksum = hasher.finish();
+        let checksum = compute_checksum(header, plain);
 
         let Ok(tag) = tag_storage.try_into() else {
             return Err(CryptoError);
@@ -473,10 +473,7 @@ mod tests {
 
         if let Some(valid_tag) = tag_mode {
             let (header, plain) = packet.split_at(header_len);
-            let mut hasher = SeaHasher::default();
-            header.hash(&mut hasher);
-            plain.hash(&mut hasher);
-            let mut checksum = hasher.finish();
+            let mut checksum = compute_checksum(header, plain);
             if !valid_tag {
                 checksum ^= 1;
             }
@@ -508,6 +505,46 @@ mod tests {
         send.write_all(msg).await.unwrap();
         send.finish().unwrap();
         send.stopped().await.unwrap();
+    }
+
+    #[test]
+    fn checksum_is_portable_and_matches_64bit_v0_3_0() {
+        // Architecture-independent golden test vector (identical on 32-bit and 64-bit targets)
+        let mut expected_hasher = SeaHasher::default();
+        expected_hasher.write(&4u64.to_le_bytes());
+        expected_hasher.write(b"head");
+        expected_hasher.write(&7u64.to_le_bytes());
+        expected_hasher.write(b"payload");
+        let expected = expected_hasher.finish();
+
+        assert_eq!(compute_checksum(b"head", b"payload"), expected);
+        // Domain separation between header and payload
+        assert_ne!(
+            compute_checksum(b"ab", b"cd"),
+            compute_checksum(b"a", b"bcd")
+        );
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            use std::hash::Hash;
+
+            for header_len in [0usize, 1, 7, 8, 29, 64] {
+                for payload_len in [0usize, 1, 7, 8, 31, 1200] {
+                    let header: Vec<u8> = (0..header_len).map(|i| (i * 3 + 1) as u8).collect();
+                    let payload: Vec<u8> = (0..payload_len).map(|i| (i * 7 + 5) as u8).collect();
+
+                    let mut legacy = SeaHasher::default();
+                    header.as_slice().hash(&mut legacy);
+                    payload.as_slice().hash(&mut legacy);
+
+                    assert_eq!(
+                        compute_checksum(&header, &payload),
+                        legacy.finish(),
+                        "mismatch for header_len={header_len}, payload_len={payload_len}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
